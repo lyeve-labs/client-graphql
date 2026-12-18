@@ -100,9 +100,17 @@ const sub = gql.subscribe<{
 
 The subscription root also carries `schemaChanged { schema action timestamp }`.
 
+Every subscription of one client shares one WebSocket. The first subscription
+opens it and the socket closes once the last one ends. Each subscription has
+its own id on the socket, so an `error` or a `complete` for one ends that
+subscription and leaves the others running. A subscription made after the
+`token` in the config changed opens a new socket under the new token, and the
+subscriptions already running stay on the old socket until they end.
+
 A subscription that ends without a `complete` from the server calls `onError`
 once: a close the app did not ask for (with its code and reason), a transport
-error, or a connection that answers nothing for 60 seconds. Nothing reaches the
+error, or a connection that answers nothing for 60 seconds. When the shared
+socket ends that way, every live subscription hears it. Nothing reaches the
 handlers after that, and the app subscribes again to resume.
 
 ## API

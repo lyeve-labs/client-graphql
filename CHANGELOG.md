@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Subscriptions of one client share one WebSocket, opened by the first and closed after the last, instead of one socket each. A page with several subscriptions now holds one connection and authenticates once. When that socket drops, every live subscription receives the error.
+- An `error` message from the server ends that subscription, as a `complete` does, so a later drop of the socket no longer reports it a second time.
+- A subscription made after the configured `token` changed opens a new socket under the new token. The subscriptions already running stay on the old socket until they end.
+
 ## [0.1.11] - 2026-10-22
 
 ### Changed
