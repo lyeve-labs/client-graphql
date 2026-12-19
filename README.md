@@ -112,7 +112,8 @@ subscriptions run in a browser that holds that cookie:
 1. Serve the page from the API's origin, or from an origin on the same site
    that `CORS_ORIGINS` lists. The session cookie is not sent across sites.
 2. Sign the user in from that page with `POST /api/admin/auth/login`. The
-   browser keeps the session cookie the engine sets.
+   browser keeps the session cookie the engine sets. From another origin, the
+   request needs `credentials: "include"`, or the browser drops the cookie.
 3. Create the client with `baseUrl` set to the API origin and no `token`, then
    subscribe:
 
@@ -149,8 +150,9 @@ subscription and leaves the others running. A subscription made after the
 subscriptions already running stay on the old socket until they end.
 
 A subscription that ends without a `complete` from the server calls `onError`
-once. That happens on a close the app did not ask for (with its code and reason), a transport
-error, or a connection that answers nothing for 60 seconds. When the shared
+once. That happens on a close the app did not ask for (with its code and
+reason), a transport error, or a connection that answers nothing for 60
+seconds. When the shared
 socket ends that way, every live subscription hears it. Nothing reaches the
 handlers after that, and the app subscribes again to resume.
 
