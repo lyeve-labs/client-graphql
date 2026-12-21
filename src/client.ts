@@ -38,6 +38,7 @@ export class GraphQLClient {
   #config: GraphQLClientConfig;
   #httpClient: HttpClient;
   #baseUrl: string;
+  #conn: Connection | null = null;
 
   constructor(config: GraphQLClientConfig) {
     this.#config = config;
@@ -73,26 +74,85 @@ export class GraphQLClient {
    *
    * The ws URL is derived from the baseUrl. For http://localhost:3001,
    * the WebSocket connects to ws://localhost:3001/api/v1/graphql/ws.
+   *
+   * Every subscription of one client shares one socket. The first opens it
+   * and the last to end closes it. A subscription made after the token
+   * changed opens a new socket under the new token, and the subscriptions
+   * already running stay on the old one until they end.
    */
   subscribe<T = unknown>(
     subscription: string,
     variables: Record<string, unknown> | undefined,
     handlers: SubscriptionHandlers<T>,
   ): SubscriptionHandle {
-    const wsUrl = this.#baseUrl.replace(/^http/, "ws") + "/api/v1/graphql/ws";
+    const token = this.#config.token;
+    if (!this.#conn || this.#conn.token !== token)
+      this.#conn = this.#connect(token);
+    const conn = this.#conn;
+    const sub: Subscription = {
+      id:
+        (typeof crypto !== "undefined" && crypto.randomUUID?.()) ||
+        `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+      payload: { query: subscription, variables: variables ?? {} },
+      handlers: handlers as SubscriptionHandlers,
+    };
+    conn.subs.set(sub.id, sub);
+    if (conn.acked) conn.start(sub);
 
+    return {
+      unsubscribe: () => {
+        if (!conn.subs.delete(sub.id)) return;
+        // Before the ack the socket may still be connecting, where a send
+        // throws, and the server holds no operation to complete.
+        if (conn.acked)
+          conn.ws.send(JSON.stringify({ id: sub.id, type: "complete" }));
+        conn.releaseIfIdle();
+      },
+    };
+  }
+
+  #connect(token: string | undefined): Connection {
+    const wsUrl = this.#baseUrl.replace(/^http/, "ws") + "/api/v1/graphql/ws";
     const ws = new WebSocket(wsUrl, "graphql-transport-ws");
-    let unsubscribed = false;
-    let subId: string | null = null;
     let keepAlive: ReturnType<typeof setTimeout> | undefined;
 
-    // The subscription ends once, whichever way it ends, so the app hears
-    // about it once and nothing reaches it afterward.
-    const end = (err?: Error) => {
+    const conn: Connection = {
+      ws,
+      token,
+      acked: false,
+      closed: false,
+      subs: new Map(),
+      start: (sub) =>
+        ws.send(
+          JSON.stringify({
+            id: sub.id,
+            type: "subscribe",
+            payload: sub.payload,
+          }),
+        ),
+      releaseIfIdle: () => {
+        if (conn.subs.size > 0) return;
+        detach();
+        ws.close(1000);
+      },
+    };
+
+    // The socket stops serving this client once, whichever way it ends, so
+    // nothing reaches a handler afterward and the next subscription opens a
+    // new socket.
+    const detach = () => {
       clearTimeout(keepAlive);
-      if (unsubscribed) return;
-      unsubscribed = true;
-      if (err) handlers.onError?.(err);
+      conn.closed = true;
+      if (this.#conn === conn) this.#conn = null;
+    };
+
+    // A socket that ends under live subscriptions ends each of them once,
+    // with the same error.
+    const fail = (err: Error) => {
+      detach();
+      const live = [...conn.subs.values()];
+      conn.subs.clear();
+      for (const sub of live) sub.handlers.onError?.(err);
     };
 
     // Any message proves the connection alive. After a silence the client
@@ -108,7 +168,7 @@ export class GraphQLClient {
             awaitTraffic(true);
             return;
           }
-          end(
+          fail(
             new Error(
               "WebSocket connection lost: the server did not answer a ping",
             ),
@@ -120,14 +180,13 @@ export class GraphQLClient {
     };
 
     ws.onopen = () => {
-      const payload = this.#config.token
-        ? { authorization: `Bearer ${this.#config.token}` }
-        : {};
+      if (conn.closed) return;
+      const payload = token ? { authorization: `Bearer ${token}` } : {};
       ws.send(JSON.stringify({ type: "connection_init", payload }));
       awaitTraffic();
 
       ws.onmessage = (e: MessageEvent) => {
-        if (unsubscribed) return;
+        if (conn.closed) return;
         awaitTraffic();
         const msg = JSON.parse(e.data);
         if (msg.type === "ping") {
@@ -141,53 +200,56 @@ export class GraphQLClient {
           return;
         }
         if (msg.type === "connection_ack") {
-          subId =
-            (typeof crypto !== "undefined" && crypto.randomUUID?.()) ||
-            `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-          ws.send(
-            JSON.stringify({
-              id: subId,
-              type: "subscribe",
-              payload: { query: subscription, variables: variables ?? {} },
-            }),
-          );
+          conn.acked = true;
+          for (const sub of conn.subs.values()) conn.start(sub);
           return;
         }
-        if (!subId || msg.id !== subId) return;
-        if (msg.type === "next") handlers.onData(msg.payload.data as T);
-        else if (msg.type === "error")
-          handlers.onError?.(new Error(JSON.stringify(msg.payload)));
-        else if (msg.type === "complete") {
-          handlers.onComplete?.();
-          end();
-          ws.close();
+        const sub = conn.subs.get(msg.id);
+        if (!sub) return;
+        if (msg.type === "next") {
+          sub.handlers.onData(msg.payload.data);
+          return;
         }
+        // An error ends the operation on the server just as a complete does.
+        if (msg.type !== "error" && msg.type !== "complete") return;
+        conn.subs.delete(sub.id);
+        if (msg.type === "error")
+          sub.handlers.onError?.(new Error(JSON.stringify(msg.payload)));
+        else sub.handlers.onComplete?.();
+        conn.releaseIfIdle();
       };
     };
 
     // An error event is always followed by a close event, which then has
     // nothing to add.
-    ws.onerror = () => end(new Error("WebSocket error"));
+    ws.onerror = () => fail(new Error("WebSocket error"));
 
     ws.onclose = (e: CloseEvent) =>
-      end(
+      fail(
         new Error(
           `WebSocket closed with code ${e.code}` +
             (e.reason ? `: ${e.reason}` : ""),
         ),
       );
 
-    return {
-      unsubscribe: () => {
-        // Before the ack the socket may still be connecting, where a send
-        // throws, and the server holds no operation to complete.
-        if (subId && !unsubscribed)
-          ws.send(JSON.stringify({ id: subId, type: "complete" }));
-        end();
-        ws.close(1000);
-      },
-    };
+    return conn;
   }
+}
+
+interface Subscription {
+  id: string;
+  payload: { query: string; variables: Record<string, unknown> };
+  handlers: SubscriptionHandlers;
+}
+
+interface Connection {
+  ws: WebSocket;
+  token: string | undefined;
+  acked: boolean;
+  closed: boolean;
+  subs: Map<string, Subscription>;
+  start: (sub: Subscription) => void;
+  releaseIfIdle: () => void;
 }
 
 /** Create a GraphQL client backed by an existing HttpClient. */

@@ -701,6 +701,202 @@ describe("GraphQLClient", () => {
       expect(onError).not.toHaveBeenCalled();
     });
 
+    it("carries three subscriptions on one socket and closes it after the last", () => {
+      const client = makeClient();
+      const subs = ["a", "b", "c"].map((f) =>
+        client.subscribe(`subscription { ${f} }`, undefined, {
+          onData: () => {},
+        }),
+      );
+
+      expect(wsInstances).toHaveLength(1);
+      const ws = wsInstances[0];
+      ws.triggerOpen();
+      ws.triggerMessage({ type: "connection_ack" });
+      const ids = sent(ws)
+        .filter((m) => m.type === "subscribe")
+        .map((m) => m.id);
+      expect(new Set(ids).size).toBe(3);
+
+      subs[0].unsubscribe();
+      subs[1].unsubscribe();
+      expect(ws.close).not.toHaveBeenCalled();
+      subs[2].unsubscribe();
+      expect(ws.close).toHaveBeenCalledWith(1000);
+      expect(sent(ws).filter((m) => m.type === "complete")).toHaveLength(3);
+    });
+
+    it("routes each message to its own subscription by id", () => {
+      const client = makeClient();
+      const a = vi.fn();
+      const b = vi.fn();
+      client.subscribe("subscription { a }", undefined, { onData: a });
+      client.subscribe("subscription { b }", undefined, { onData: b });
+      const ws = wsInstances[0];
+      ws.triggerOpen();
+      ws.triggerMessage({ type: "connection_ack" });
+      const [idA, idB] = sent(ws)
+        .filter((m) => m.type === "subscribe")
+        .map((m) => m.id);
+
+      ws.triggerMessage({ id: idB, type: "next", payload: { data: "to b" } });
+      ws.triggerMessage({ id: idA, type: "next", payload: { data: "to a" } });
+
+      expect(a.mock.calls).toEqual([["to a"]]);
+      expect(b.mock.calls).toEqual([["to b"]]);
+    });
+
+    it("subscribes at once when the socket is already acknowledged", () => {
+      const client = makeClient();
+      client.subscribe("subscription { a }", undefined, { onData: () => {} });
+      const ws = wsInstances[0];
+      ws.triggerOpen();
+      ws.triggerMessage({ type: "connection_ack" });
+
+      client.subscribe("subscription { b }", { k: 1 }, { onData: () => {} });
+
+      expect(wsInstances).toHaveLength(1);
+      expect(sent(ws).at(-1)).toMatchObject({
+        type: "subscribe",
+        payload: { query: "subscription { b }", variables: { k: 1 } },
+      });
+      expect(sent(ws).filter((m) => m.type === "connection_init")).toHaveLength(
+        1,
+      );
+    });
+
+    it("keeps the other subscriptions when one errors or completes", () => {
+      const client = makeClient();
+      const handlers = [0, 1, 2].map(() => ({
+        onData: vi.fn(),
+        onError: vi.fn(),
+        onComplete: vi.fn(),
+      }));
+      handlers.forEach((h, i) =>
+        client.subscribe(`subscription { s${i} }`, undefined, h),
+      );
+      const ws = wsInstances[0];
+      ws.triggerOpen();
+      ws.triggerMessage({ type: "connection_ack" });
+      const ids = sent(ws)
+        .filter((m) => m.type === "subscribe")
+        .map((m) => m.id);
+
+      ws.triggerMessage({
+        id: ids[0],
+        type: "error",
+        payload: [{ message: "x" }],
+      });
+      ws.triggerMessage({ id: ids[1], type: "complete" });
+      ws.triggerMessage({ id: ids[2], type: "next", payload: { data: 3 } });
+
+      expect(handlers[0].onError).toHaveBeenCalledTimes(1);
+      expect(handlers[1].onComplete).toHaveBeenCalledTimes(1);
+      expect(handlers[2].onData).toHaveBeenCalledWith(3);
+      expect(handlers[2].onError).not.toHaveBeenCalled();
+      expect(handlers[2].onComplete).not.toHaveBeenCalled();
+      expect(ws.close).not.toHaveBeenCalled();
+
+      ws.triggerMessage({ id: ids[2], type: "error", payload: [] });
+      expect(handlers[2].onError).toHaveBeenCalledTimes(1);
+      expect(ws.close).toHaveBeenCalledWith(1000);
+    });
+
+    it("closes the socket when its last subscription ends by error", () => {
+      vi.useFakeTimers();
+      const client = makeClient();
+      const onError = vi.fn();
+      client.subscribe("subscription { x }", undefined, {
+        onData: () => {},
+        onError,
+      });
+      const ws = wsInstances[0];
+      ws.triggerOpen();
+      ws.triggerMessage({ type: "connection_ack" });
+      const subId = sent(ws)[1].id;
+
+      ws.triggerMessage({ id: subId, type: "error", payload: [] });
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(ws.close).toHaveBeenCalledWith(1000);
+      expect(vi.getTimerCount()).toBe(0);
+
+      ws.triggerClose(1000);
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    it("opens a new socket under a changed token and keeps the old one for its subscriptions", () => {
+      const fetchFn = stubFetch(() => jsonResponse({}));
+      const httpClient = createClient(fetchFn as unknown as typeof fetch);
+      const config = { httpClient, token: "first" };
+      const client = createGraphQLClient(config);
+      const onData = vi.fn();
+      const old = client.subscribe("subscription { a }", undefined, { onData });
+      const oldWs = wsInstances[0];
+      oldWs.triggerOpen();
+      oldWs.triggerMessage({ type: "connection_ack" });
+      const oldId = sent(oldWs)[1].id;
+
+      config.token = "second";
+      client.subscribe("subscription { b }", undefined, { onData: () => {} });
+      client.subscribe("subscription { c }", undefined, { onData: () => {} });
+
+      expect(wsInstances).toHaveLength(2);
+      const newWs = wsInstances[1];
+      newWs.triggerOpen();
+      expect(sent(newWs)[0]).toEqual({
+        type: "connection_init",
+        payload: { authorization: "Bearer second" },
+      });
+      expect(sent(oldWs)[0].payload).toEqual({
+        authorization: "Bearer first",
+      });
+      expect(sent(oldWs).filter((m) => m.type === "subscribe")).toHaveLength(1);
+
+      oldWs.triggerMessage({ id: oldId, type: "next", payload: { data: 1 } });
+      expect(onData).toHaveBeenCalledWith(1);
+      expect(oldWs.close).not.toHaveBeenCalled();
+      old.unsubscribe();
+      expect(oldWs.close).toHaveBeenCalledWith(1000);
+      expect(newWs.close).not.toHaveBeenCalled();
+    });
+
+    it("reports a dropped shared socket to every live subscription once", () => {
+      const client = makeClient();
+      const errors = [vi.fn(), vi.fn(), vi.fn()];
+      const subs = errors.map((onError) =>
+        client.subscribe("subscription { x }", undefined, {
+          onData: () => {},
+          onError,
+        }),
+      );
+      const ws = wsInstances[0];
+      ws.triggerOpen();
+      ws.triggerMessage({ type: "connection_ack" });
+      subs[0].unsubscribe();
+
+      ws.triggerClose(4400, "Bad");
+
+      expect(errors[0]).not.toHaveBeenCalled();
+      for (const onError of errors.slice(1)) {
+        expect(onError).toHaveBeenCalledTimes(1);
+        expect(onError.mock.calls[0][0].message).toContain("4400");
+      }
+    });
+
+    it("opens a new socket for a subscription after the last one closed", () => {
+      const client = makeClient();
+      const first = client.subscribe("subscription { x }", undefined, {
+        onData: () => {},
+      });
+      first.unsubscribe();
+      client.subscribe("subscription { x }", undefined, { onData: () => {} });
+
+      expect(wsInstances).toHaveLength(2);
+      wsInstances[0].triggerClose(1000);
+      wsInstances[1].triggerOpen();
+      expect(sent(wsInstances[1])[0].type).toBe("connection_init");
+    });
+
     it("stops its keep-alive once unsubscribed", () => {
       vi.useFakeTimers();
       const client = makeClient();
